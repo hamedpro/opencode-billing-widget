@@ -1,0 +1,11 @@
+.build/
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+.swiftpm/
+DerivedData/
+*.app
+.DS_Store
+xcuserdata/
