@@ -7,6 +7,8 @@ final class BillingPopover: NSObject, NSPopoverDelegate {
   private let content = BillingContentViewController()
   var onRefresh: (() -> Void)?
   var onQuit: (() -> Void)?
+  /// Called when the user picks a range; `nil` means "follow today".
+  var onRangeChange: ((SpendRange?) -> Void)?
 
   override init() {
     super.init()
@@ -16,6 +18,7 @@ final class BillingPopover: NSObject, NSPopoverDelegate {
     popover.delegate = self
     content.onRefresh = { [weak self] in self?.onRefresh?() }
     content.onQuit = { [weak self] in self?.onQuit?() }
+    content.onRangeChange = { [weak self] range in self?.onRangeChange?(range) }
   }
 
   func configure(domainName: String, accessUserName: String) {
@@ -86,29 +89,32 @@ private final class ProgressBar: NSView {
 @MainActor
 final class BillingContentViewController: NSViewController {
   private static let width: CGFloat = 360
+  /// Longest range the pickers allow, so a stray date cannot trigger hundreds
+  /// of monthly requests.
+  private static let maxRangeMonths = 60
 
   var onRefresh: (() -> Void)?
   var onQuit: (() -> Void)?
+  /// Called when the user picks a range; `nil` means "follow today".
+  var onRangeChange: ((SpendRange?) -> Void)?
 
   private var snapshot: Snapshot?
   private var errorText: String?
   private var nextRefresh: TimeInterval = BillingService.refreshInterval
   private var domainName = "personal"
   private var accessUserName = "opencode"
-  private var breakdownSegment = 2 // Today / Week / Month
 
   private var headerSubtitle: NSTextField!
-  private var todayValue: NSTextField!
-  private var todayTokens: NSTextField!
-  private var weekValue: NSTextField!
-  private var weekTokens: NSTextField!
-  private var monthValue: NSTextField!
-  private var monthTokens: NSTextField!
+  private var fromPicker: NSDatePicker!
+  private var toPicker: NSDatePicker!
+  private var rangeValue: NSTextField!
+  private var rangeTokens: NSTextField!
+  private var rangeNote: NSTextField!
   private var budgetLabel: NSTextField!
   private var budgetBar: ProgressBar!
   private var balanceValue: NSTextField!
   private var balanceNote: NSTextField!
-  private var segmentControl: NSSegmentedControl!
+  private var breakdownRangeLabel: NSTextField!
   private var breakdownRows: NSStackView!
   private var errorLabel: NSTextField!
   private var footnoteLabel: NSTextField!
@@ -166,28 +172,41 @@ final class BillingContentViewController: NSViewController {
     refreshButton.heightAnchor.constraint(equalToConstant: 22).isActive = true
     let header = makeHorizontal([titleBlock, refreshButton], spacing: 8)
 
-    // Periods card
-    let separator1 = makeSeparator()
-    let separator2 = makeSeparator()
-    todayValue = makeValueLabel(size: 13.5)
-    todayTokens = makeLabel("", size: 11, color: .secondaryLabelColor, monospacedDigits: true)
-    weekValue = makeValueLabel(size: 13.5)
-    weekTokens = makeLabel("", size: 11, color: .secondaryLabelColor, monospacedDigits: true)
-    monthValue = makeValueLabel(size: 13.5)
-    monthTokens = makeLabel("", size: 11, color: .secondaryLabelColor, monospacedDigits: true)
+    // Range card
+    let rangeHeading = makeLabel("Spend range", size: 12.5, weight: .medium)
+    rangeHeading.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let todayButton = NSButton(title: "Today", target: self, action: #selector(todayTapped))
+    todayButton.isBordered = false
+    todayButton.font = .systemFont(ofSize: 11, weight: .medium)
+    todayButton.contentTintColor = .controlAccentColor
+    todayButton.toolTip = "Reset the range to today"
+    todayButton.setContentHuggingPriority(.required, for: .horizontal)
+    todayButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+    let rangeHeader = makeHorizontal([rangeHeading, todayButton], spacing: 8)
+
+    let fromLabel = makeLabel("From", size: 11, color: .secondaryLabelColor)
+    let toLabel = makeLabel("To", size: 11, color: .secondaryLabelColor)
+    fromPicker = makeDatePicker(action: #selector(fromPickerChanged(_:)), label: "From date")
+    toPicker = makeDatePicker(action: #selector(toPickerChanged(_:)), label: "To date")
+    let pickerRow = makeHorizontal([fromLabel, fromPicker, toLabel, toPicker], spacing: 6)
+
+    rangeValue = makeValueLabel(size: 18)
+    rangeValue.alignment = .left
+    let rangeUnit = makeLabel("Toman", size: 10.5, color: .secondaryLabelColor)
+    let valueRow = makeHorizontal([rangeValue, rangeUnit], spacing: 4)
+    rangeTokens = makeLabel("", size: 11, color: .secondaryLabelColor, monospacedDigits: true)
+    rangeNote = makeLabel("", size: 10.5, color: .tertiaryLabelColor)
+
     budgetLabel = makeLabel("", size: 11, color: .secondaryLabelColor, monospacedDigits: true)
     budgetBar = ProgressBar()
     budgetBar.translatesAutoresizingMaskIntoConstraints = false
     budgetBar.heightAnchor.constraint(equalToConstant: 5).isActive = true
 
-    let periodsStack = makeVertical([
-      makePeriodBlock(title: "Today", value: todayValue, tokens: todayTokens),
-      separator1,
-      makePeriodBlock(title: "This week", value: weekValue, tokens: weekTokens),
-      separator2,
-      makeVertical([makePeriodBlock(title: "This month", value: monthValue, tokens: monthTokens), budgetLabel, budgetBar], spacing: 6),
-    ], spacing: 9)
-    let periodsCard = makeCard(periodsStack)
+    let rangeStack = makeVertical(
+      [rangeHeader, pickerRow, valueRow, rangeTokens, rangeNote, budgetLabel, budgetBar],
+      spacing: 7
+    )
+    let rangeCard = makeCard(rangeStack)
 
     // Balance card
     let balanceTitle = makeLabel("Money left", size: 13, weight: .medium)
@@ -215,16 +234,12 @@ final class BillingContentViewController: NSViewController {
     // Breakdown card
     let breakdownTitle = makeLabel("Tokens by model", size: 12.5, weight: .semibold)
     breakdownTitle.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    segmentControl = NSSegmentedControl(
-      labels: ["Today", "Week", "Month"],
-      trackingMode: .selectOne,
-      target: self,
-      action: #selector(segmentChanged(_:))
-    )
-    segmentControl.selectedSegment = breakdownSegment
-    segmentControl.controlSize = .small
-    segmentControl.font = .systemFont(ofSize: 10.5, weight: .medium)
-    let breakdownHeader = makeHorizontal([breakdownTitle, segmentControl], spacing: 8)
+    breakdownRangeLabel = makeLabel("", size: 10.5, color: .secondaryLabelColor)
+    breakdownRangeLabel.alignment = .right
+    breakdownRangeLabel.lineBreakMode = .byTruncatingMiddle
+    breakdownRangeLabel.setContentHuggingPriority(.required, for: .horizontal)
+    breakdownRangeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    let breakdownHeader = makeHorizontal([breakdownTitle, breakdownRangeLabel], spacing: 8)
     breakdownRows = makeVertical([], spacing: 6)
     let breakdownStack = makeVertical([breakdownHeader, breakdownRows], spacing: 9)
     let breakdownCard = makeCard(breakdownStack)
@@ -253,7 +268,7 @@ final class BillingContentViewController: NSViewController {
 
     let rootStack = makeVertical([
       header,
-      periodsCard,
+      rangeCard,
       balanceCard,
       breakdownCard,
       errorLabel,
@@ -269,13 +284,31 @@ final class BillingContentViewController: NSViewController {
       root.widthAnchor.constraint(equalToConstant: Self.width),
     ])
 
+    let calendar = Billing.calendar()
+    let today = calendar.startOfDay(for: Date())
+    fromPicker.dateValue = today
+    toPicker.dateValue = today
+    updatePickerBounds(now: Date())
+
     render()
   }
 
-  private func makePeriodBlock(title: String, value: NSTextField, tokens: NSTextField) -> NSStackView {
-    let titleLabel = makeLabel(title, size: 12.5, weight: .medium)
-    let row = makeHorizontal([titleLabel, value], spacing: 8)
-    return makeVertical([row, tokens], spacing: 2)
+  private func makeDatePicker(action: Selector, label: String) -> NSDatePicker {
+    let picker = NSDatePicker()
+    picker.datePickerStyle = .textFieldAndStepper
+    picker.datePickerElements = [.yearMonthDay]
+    picker.datePickerMode = .single
+    picker.calendar = Billing.calendar()
+    picker.timeZone = Billing.defaultTimeZone
+    picker.locale = Locale(identifier: "en_US_POSIX")
+    picker.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+    picker.controlSize = .small
+    picker.target = self
+    picker.action = action
+    picker.setAccessibilityLabel(label)
+    picker.translatesAutoresizingMaskIntoConstraints = false
+    picker.widthAnchor.constraint(equalToConstant: 116).isActive = true
+    return picker
   }
 
   // MARK: Rendering
@@ -283,48 +316,52 @@ final class BillingContentViewController: NSViewController {
   private func render() {
     let snap = snapshot
     headerSubtitle.stringValue = "access user “\(accessUserName)” · \(snap?.domainName ?? domainName) gateway"
+    updatePickerBounds(now: Date())
 
     if let snap {
-      todayValue.stringValue = "\(Billing.grouped(snap.todayToman)) Toman"
-      todayTokens.stringValue = Billing.tokenLine(snap.today.total)
-      weekValue.stringValue = "\(Billing.grouped(snap.weekToman)) Toman"
-      weekTokens.stringValue = Billing.tokenLine(snap.week.total)
-      monthValue.stringValue = "\(Billing.grouped(snap.monthToman)) Toman"
-      monthTokens.stringValue = Billing.tokenLine(snap.month.total)
+      let r = snap.range
+      syncPickers(to: r.range)
+      // Whole-month ranges are exact Arvan-reported spend; partial months are
+      // allocated shares, hence the "≈".
+      rangeValue.stringValue = "\(r.isExact ? "" : "≈ ")\(Billing.grouped(r.spendToman))"
+      rangeTokens.stringValue = Billing.tokenLine(r.usage.total)
+      rangeNote.stringValue = r.isExact
+        ? "Arvan reported spend"
+        : "Share of Arvan reported spend, weighted by token cost"
+      breakdownRangeLabel.stringValue = Billing.rangeLabel(fromDay: r.range.fromDay, toDay: r.range.toDay)
 
       if let fraction = snap.budgetFraction, let budgetIRR = snap.monthBudgetIRR {
         let budgetToman = Billing.irrToToman(budgetIRR)
-        budgetLabel.stringValue = "\(Int((fraction * 100).rounded()))% of \(Billing.grouped(budgetToman)) Toman budget · \(snap.monthRequests) requests"
+        budgetLabel.stringValue = "This month: \(Int((fraction * 100).rounded()))% of \(Billing.grouped(budgetToman)) Toman budget · \(snap.monthRequests) requests"
         budgetBar.fraction = CGFloat(fraction)
         budgetBar.tint = fraction >= 0.9 ? .systemRed : (fraction >= 0.75 ? .systemOrange : .controlAccentColor)
         budgetBar.isHidden = false
       } else {
-        budgetLabel.stringValue = "\(snap.monthRequests) requests reported by Arvan"
+        budgetLabel.stringValue = "This month: \(snap.monthRequests) requests reported by Arvan"
         budgetBar.isHidden = true
       }
+      budgetLabel.isHidden = false
+      rangeNote.isHidden = false
 
       balanceValue.stringValue = Billing.grouped(snap.walletToman)
       balanceNote.stringValue = "Wallet balance · menu bar shows \(Billing.grouped(snap.roundedBalanceToman)) (rounded to 50K)"
     } else {
-      for label in [todayValue, weekValue, monthValue, balanceValue] { label?.stringValue = "—" }
-      todayTokens.stringValue = "Waiting for Arvan…"
-      weekTokens.isHidden = true
-      monthTokens.isHidden = true
+      rangeValue.stringValue = "—"
+      rangeTokens.stringValue = "Waiting for Arvan…"
+      rangeNote.stringValue = ""
+      rangeNote.isHidden = true
       budgetLabel.stringValue = ""
       budgetLabel.isHidden = true
       budgetBar.isHidden = true
+      breakdownRangeLabel.stringValue = ""
+      balanceValue.stringValue = "—"
       balanceNote.stringValue = "Wallet balance · menu bar shows it rounded to 50K"
-    }
-    if snap != nil {
-      weekTokens.isHidden = false
-      monthTokens.isHidden = false
-      budgetLabel.isHidden = false
     }
 
     let sourceName = snap?.accessUserName ?? accessUserName
-    var footnote = "Month spend is Arvan's reported spend for access user “\(sourceName)”. Today and this week are shares of that reported spend, weighted by OpenCode token cost per model."
+    var footnote = "Spend for the selected range comes from Arvan's reported monthly spend for access user “\(sourceName)”: whole months are exact, partial months are shares weighted by OpenCode token cost per model. The menu bar always shows today's share and the wallet balance rounded to 50K."
     if let snap, !snap.pricesAvailable {
-      footnote += " Model prices are unavailable right now, so today and this week cannot be split out."
+      footnote += " Model prices are unavailable right now, so partial months and today cannot be allocated."
     }
     footnoteLabel.stringValue = footnote
 
@@ -359,21 +396,15 @@ final class BillingContentViewController: NSViewController {
       return
     }
 
-    let period: PeriodUsage
-    switch breakdownSegment {
-    case 0: period = snap.today
-    case 1: period = snap.week
-    default: period = snap.month
-    }
-
+    let usage = snap.range.usage
     addBreakdownRow(makeBreakdownRow(model: "Model", input: "In", output: "Out", cache: "Cache", isHeader: true))
-    let models = period.modelsSorted(prices: snap.prices)
+    let models = usage.modelsSorted(prices: snap.prices)
     if models.isEmpty {
-      addBreakdownRow(makeLabel("No token records for this period.", size: 11, color: .secondaryLabelColor))
+      addBreakdownRow(makeLabel("No token records in this range.", size: 11, color: .secondaryLabelColor))
       return
     }
     for model in models {
-      let tokens = period.byModel[model] ?? TokenTotals()
+      let tokens = usage.byModel[model] ?? TokenTotals()
       let row = makeBreakdownRow(
         model: model,
         input: Billing.compact(Double(tokens.input)),
@@ -422,15 +453,76 @@ final class BillingContentViewController: NSViewController {
     }
   }
 
+  // MARK: Date range
+
+  private func earliestSelectableDay(now: Date, calendar: Calendar) -> Date {
+    let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now))!
+    return calendar.date(byAdding: .month, value: -(Self.maxRangeMonths - 1), to: monthStart)!
+  }
+
+  private func updatePickerBounds(now: Date) {
+    let calendar = Billing.calendar()
+    let today = calendar.startOfDay(for: now)
+    let maxDate = calendar.date(byAdding: .day, value: 1, to: today)!
+    let minDate = earliestSelectableDay(now: now, calendar: calendar)
+    for picker in [fromPicker!, toPicker!] where picker.minDate != minDate || picker.maxDate != maxDate {
+      picker.minDate = minDate
+      picker.maxDate = maxDate
+    }
+  }
+
+  /// Mirrors a snapshot's (clamped) range into the pickers without firing actions.
+  private func syncPickers(to range: SpendRange) {
+    let calendar = Billing.calendar()
+    if calendar.startOfDay(for: fromPicker.dateValue) != range.fromDay {
+      fromPicker.dateValue = range.fromDay
+    }
+    if calendar.startOfDay(for: toPicker.dateValue) != range.toDay {
+      toPicker.dateValue = range.toDay
+    }
+  }
+
   // MARK: Actions
 
   @objc private func refreshTapped() { onRefresh?() }
   @objc private func quitTapped() { onQuit?() }
 
-  @objc private func segmentChanged(_ sender: NSSegmentedControl) {
-    breakdownSegment = sender.selectedSegment
-    rebuildBreakdown()
-    resize()
+  @objc private func fromPickerChanged(_ sender: NSDatePicker) {
+    readPickerRange(changedFrom: true)
+  }
+
+  @objc private func toPickerChanged(_ sender: NSDatePicker) {
+    readPickerRange(changedFrom: false)
+  }
+
+  /// Normalises the two pickers (no future days, from <= to, within the
+  /// lookback limit) and asks the app to refresh for the new range.
+  private func readPickerRange(changedFrom: Bool) {
+    let calendar = Billing.calendar()
+    let now = Date()
+    let today = calendar.startOfDay(for: now)
+    let minDay = earliestSelectableDay(now: now, calendar: calendar)
+
+    var from = min(calendar.startOfDay(for: fromPicker.dateValue), today)
+    var to = min(calendar.startOfDay(for: toPicker.dateValue), today)
+    from = max(from, minDay)
+    to = max(to, minDay)
+    if from > to {
+      if changedFrom { to = from } else { from = to }
+    }
+
+    fromPicker.dateValue = from
+    toPicker.dateValue = to
+    onRangeChange?(SpendRange(fromDay: from, toDay: to))
+  }
+
+  @objc private func todayTapped() {
+    let calendar = Billing.calendar()
+    let today = calendar.startOfDay(for: Date())
+    fromPicker.dateValue = today
+    toPicker.dateValue = today
+    // nil = keep following today if the app stays open past midnight.
+    onRangeChange?(nil)
   }
 
   // MARK: Factories
@@ -458,14 +550,6 @@ final class BillingContentViewController: NSViewController {
     label.setContentHuggingPriority(.required, for: .horizontal)
     label.setContentCompressionResistancePriority(.required, for: .horizontal)
     return label
-  }
-
-  private func makeSeparator() -> NSView {
-    let line = NSBox()
-    line.boxType = .separator
-    line.translatesAutoresizingMaskIntoConstraints = false
-    line.heightAnchor.constraint(equalToConstant: 1).isActive = true
-    return line
   }
 
   private func makeHorizontal(_ views: [NSView], spacing: CGFloat) -> NSStackView {

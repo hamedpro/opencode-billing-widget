@@ -1,6 +1,6 @@
 import Foundation
 
-// Pure billing logic: period windows, token aggregation, spend allocation and
+// Pure billing logic: day ranges, token aggregation, spend allocation and
 // formatting. Everything here is deterministic and unit-tested in Tests/run.swift.
 
 /// Token counters as reported by OpenCode (input excludes cached input).
@@ -60,6 +60,13 @@ struct PeriodUsage: Equatable, Sendable {
     byModel[record.model, default: TokenTotals()] += record.tokens
   }
 
+  mutating func merge(_ other: PeriodUsage) {
+    total += other.total
+    for (model, tokens) in other.byModel {
+      byModel[model, default: TokenTotals()] += tokens
+    }
+  }
+
   /// Models sorted by cost (descending) when prices are available, else by tokens.
   func modelsSorted(prices: [String: ModelPrice]) -> [String] {
     byModel.keys.sorted { a, b in
@@ -74,28 +81,32 @@ struct PeriodUsage: Equatable, Sendable {
   }
 }
 
-/// Calendar boundaries for the three reporting periods (Asia/Tehran, week starts Saturday).
-struct PeriodWindow: Equatable, Sendable {
-  var todayStart: Date
-  var weekStart: Date
-  var monthStart: Date
-  var monthEnd: Date
-  var previousMonthStart: Date
-  var previousMonthEnd: Date
+/// Day-granular selection in the billing calendar (Asia/Tehran). Both days are
+/// inclusive; `fromDay` and `toDay` are start-of-day instants.
+struct SpendRange: Equatable, Sendable {
+  var fromDay: Date
+  var toDay: Date
 
-  /// True when the current week began in the previous month, so week spend
-  /// needs that month's reported spend as well.
-  var weekCrossesMonth: Bool { weekStart < monthStart }
+  static func today(now: Date, calendar: Calendar = Billing.calendar()) -> SpendRange {
+    let day = calendar.startOfDay(for: now)
+    return SpendRange(fromDay: day, toDay: day)
+  }
+
+  /// Keeps the selection within reported time (no future days) and from <= to.
+  func clamped(now: Date, calendar: Calendar = Billing.calendar()) -> SpendRange {
+    let today = calendar.startOfDay(for: now)
+    let from = min(calendar.startOfDay(for: fromDay), today)
+    var to = min(calendar.startOfDay(for: toDay), today)
+    if to < from { to = from }
+    return SpendRange(fromDay: from, toDay: to)
+  }
 }
 
-/// Which slice of the current month the week falls in.
-struct UsageSummary: Equatable, Sendable {
-  var today = PeriodUsage()
-  var week = PeriodUsage()          // week-to-date (may reach into previous month)
-  var weekInMonth = PeriodUsage()   // part of the week inside the current month
-  var weekCarryIn = PeriodUsage()   // part of the week before the current month
-  var month = PeriodUsage()         // current calendar month
-  var previousMonth = PeriodUsage() // previous calendar month
+/// Calendar boundaries for "today" and the current month.
+struct PeriodWindow: Equatable, Sendable {
+  var todayStart: Date
+  var monthStart: Date
+  var monthEnd: Date
 }
 
 /// Arvan-reported monthly usage for the access user.
@@ -111,6 +122,34 @@ struct MonthlyUsage: Equatable, Sendable {
   var spendIRR: Double { spendMicroIRR / 1_000_000 }
 }
 
+/// One calendar month intersected with the selected range.
+struct RangeMonth: Equatable, Sendable {
+  var period: String
+  var reportedSpendIRR: Double
+  var requests: Int
+  /// Spend attributed to the selected portion of this month.
+  var allocatedSpendIRR: Double
+  /// True when the selection covers the whole month (or the whole month to
+  /// date for the current month), so `allocatedSpendIRR == reportedSpendIRR`.
+  var isWholeMonth: Bool
+  /// Tokens recorded inside the selected portion of this month.
+  var usage: PeriodUsage
+}
+
+/// Spend and tokens for the selected day range.
+struct RangeResult: Equatable, Sendable {
+  var range: SpendRange
+  var spendIRR: Double
+  var usage: PeriodUsage
+  var months: [RangeMonth]
+
+  var spendToman: Double { Billing.irrToToman(spendIRR) }
+
+  /// True when every covered month is whole, i.e. the total is exactly
+  /// Arvan's reported spend with no token-cost allocation involved.
+  var isExact: Bool { !months.isEmpty && months.allSatisfy(\.isWholeMonth) }
+}
+
 /// Everything the UI needs for one render.
 struct Snapshot: Equatable, Sendable {
   var updatedAt: Date
@@ -121,18 +160,17 @@ struct Snapshot: Equatable, Sendable {
   var monthSpendIRR: Double
   var monthBudgetIRR: Double?
   var monthRequests: Int
-  var todayToman: Double
-  var weekToman: Double
-  var monthToman: Double
-  var today: PeriodUsage
-  var week: PeriodUsage
   var month: PeriodUsage
+  var todayToman: Double
+  var today: PeriodUsage
+  var range: RangeResult
   var prices: [String: ModelPrice]
   var dbRecordCount: Int
   var pricesAvailable: Bool
 
   var walletToman: Double { Billing.irrToToman(walletIRR) }
   var roundedBalanceToman: Double { Billing.roundedDownTo50k(walletToman) }
+  var monthToman: Double { Billing.irrToToman(monthSpendIRR) }
 
   /// Budget usage for the current month, 0...1, when a budget is configured.
   var budgetFraction: Double? {
@@ -140,6 +178,7 @@ struct Snapshot: Equatable, Sendable {
     return min(max(monthSpendIRR / budget, 0), 1)
   }
 
+  /// Menu bar always tracks today, independent of the range selected in the dropdown.
   var menuBarTitle: String {
     Billing.menuBarTitle(todayToman: todayToman, balanceToman: walletToman)
   }
@@ -160,23 +199,11 @@ enum Billing {
   }
 
   static func windows(now: Date, calendar: Calendar = Billing.calendar()) -> PeriodWindow {
-    let dayStart = calendar.startOfDay(for: now)
-    // Gregorian weekday: 1 = Sunday ... 7 = Saturday. Iran's week starts Saturday.
-    let weekday = calendar.component(.weekday, from: dayStart)
-    let daysSinceSaturday = weekday % 7
-    let weekStart = calendar.date(byAdding: .day, value: -daysSinceSaturday, to: dayStart)!
-    let monthComponents = calendar.dateComponents([.year, .month], from: dayStart)
+    let todayStart = calendar.startOfDay(for: now)
+    let monthComponents = calendar.dateComponents([.year, .month], from: todayStart)
     let monthStart = calendar.date(from: monthComponents)!
     let monthEnd = calendar.date(byAdding: .month, value: 1, to: monthStart)!
-    let previousMonthStart = calendar.date(byAdding: .month, value: -1, to: monthStart)!
-    return PeriodWindow(
-      todayStart: dayStart,
-      weekStart: weekStart,
-      monthStart: monthStart,
-      monthEnd: monthEnd,
-      previousMonthStart: previousMonthStart,
-      previousMonthEnd: monthStart
-    )
+    return PeriodWindow(todayStart: todayStart, monthStart: monthStart, monthEnd: monthEnd)
   }
 
   static func periodString(for date: Date, calendar: Calendar = Billing.calendar()) -> String {
@@ -184,35 +211,17 @@ enum Billing {
     return String(format: "%04d%02d", c.year ?? 0, c.month ?? 0)
   }
 
-  static func aggregate(
-    records: [UsageRecord],
-    now: Date,
-    calendar: Calendar = Billing.calendar()
-  ) -> UsageSummary {
-    let w = windows(now: now, calendar: calendar)
-    var summary = UsageSummary()
-    for record in records {
-      let ts = record.timestamp
-      guard ts < w.monthEnd, ts <= now else { continue }
-      if ts >= w.previousMonthStart && ts < w.previousMonthEnd {
-        summary.previousMonth.add(record)
-      }
-      if ts >= w.monthStart {
-        summary.month.add(record)
-      }
-      if ts >= w.weekStart {
-        summary.week.add(record)
-        if ts >= w.monthStart {
-          summary.weekInMonth.add(record)
-        } else {
-          summary.weekCarryIn.add(record)
-        }
-      }
-      if ts >= w.todayStart {
-        summary.today.add(record)
-      }
+  /// Arvan period strings (`YYYYMM`) for every month the range touches, oldest first.
+  static func periodsCovered(by range: SpendRange, calendar: Calendar = Billing.calendar()) -> [String] {
+    let first = calendar.date(from: calendar.dateComponents([.year, .month], from: range.fromDay))!
+    let last = calendar.date(from: calendar.dateComponents([.year, .month], from: range.toDay))!
+    var periods: [String] = []
+    var cursor = first
+    while cursor <= last {
+      periods.append(periodString(for: cursor, calendar: calendar))
+      cursor = calendar.date(byAdding: .month, value: 1, to: cursor)!
     }
-    return summary
+    return periods
   }
 
   static func weightedCost(_ usage: PeriodUsage, prices: [String: ModelPrice]) -> Double {
@@ -221,63 +230,159 @@ enum Billing {
     }
   }
 
-  /// Allocates Arvan's reported monthly spend to shorter periods by token-cost
-  /// share. Arvan's per-user usage endpoint only reports monthly spend, so the
-  /// month figure is exact and today/week are a share of that exact figure
-  /// (never an independent token × list-price estimate).
+  /// Spend and tokens for an arbitrary day range.
+  ///
+  /// Arvan's per-user usage endpoint only reports monthly spend, so each month
+  /// the range touches is handled like this:
+  /// - whole month (or the whole current month to date): Arvan's reported spend
+  ///   for that month, exactly;
+  /// - partial month: that month's reported spend × the share of the month's
+  ///   token cost that falls inside the range (per Arvan list prices). If the
+  ///   month has no local token cost there is no share to compute and the
+  ///   partial month contributes 0.
+  ///
+  /// A whole month never needs local records: the reported spend is used even
+  /// if OpenCode's database is empty.
+  static func rangeResult(
+    range: SpendRange,
+    now: Date,
+    monthlyUsage: [String: MonthlyUsage],
+    records: [UsageRecord],
+    prices: [String: ModelPrice],
+    calendar: Calendar = Billing.calendar()
+  ) -> RangeResult {
+    let selection = range.clamped(now: now, calendar: calendar)
+    let rangeStart = selection.fromDay
+    let dayAfterTo = calendar.date(byAdding: .day, value: 1, to: selection.toDay)!
+    // Nothing after `now` has been reported or recorded yet.
+    let endExclusive = min(dayAfterTo, now)
+
+    let periods = periodsCovered(by: selection, calendar: calendar)
+    let periodSet = Set(periods)
+
+    var fullUsageByPeriod: [String: PeriodUsage] = [:]
+    var rangeUsageByPeriod: [String: PeriodUsage] = [:]
+    for record in records {
+      let ts = record.timestamp
+      guard ts <= now, prices[record.model] != nil else { continue }
+      let period = periodString(for: ts, calendar: calendar)
+      guard periodSet.contains(period) else { continue }
+      fullUsageByPeriod[period, default: PeriodUsage()].add(record)
+      if ts >= rangeStart && ts < endExclusive {
+        rangeUsageByPeriod[period, default: PeriodUsage()].add(record)
+      }
+    }
+
+    var result = RangeResult(range: selection, spendIRR: 0, usage: PeriodUsage(), months: [])
+    guard let firstMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: rangeStart)) else {
+      return result
+    }
+    var cursor = firstMonth
+    while cursor <= selection.toDay {
+      let period = periodString(for: cursor, calendar: calendar)
+      let monthEnd = calendar.date(byAdding: .month, value: 1, to: cursor)!
+      let monthUsage = monthlyUsage[period]
+      let reported = monthUsage?.spendIRR ?? 0
+      let fullUsage = fullUsageByPeriod[period] ?? PeriodUsage()
+      let fullCost = weightedCost(fullUsage, prices: prices)
+      let rangeUsage = rangeUsageByPeriod[period] ?? PeriodUsage()
+      let rangeCost = weightedCost(rangeUsage, prices: prices)
+
+      // The current month only has data up to `now`; a past month has all of it.
+      let monthEndEffective = min(monthEnd, now)
+      let isWholeMonth = rangeStart <= cursor && endExclusive >= monthEndEffective
+
+      let allocated: Double
+      if reported <= 0 {
+        allocated = 0
+      } else if fullCost > 0 {
+        allocated = min(max(reported * rangeCost / fullCost, 0), reported)
+      } else if isWholeMonth {
+        allocated = reported
+      } else {
+        allocated = 0
+      }
+
+      result.months.append(
+        RangeMonth(
+          period: period,
+          reportedSpendIRR: reported,
+          requests: monthUsage?.requests ?? 0,
+          allocatedSpendIRR: allocated,
+          isWholeMonth: isWholeMonth,
+          usage: rangeUsage
+        )
+      )
+      result.spendIRR += allocated
+      result.usage.merge(rangeUsage)
+      cursor = monthEnd
+    }
+    return result
+  }
+
+  /// Builds a full snapshot: current-month budget/today figures plus the
+  /// selected range. `monthlyUsage` must contain every period the range
+  /// touches; `currentUsage` always wins for the current month.
   static func snapshot(
     now: Date,
     walletIRR: Double,
-    usage: MonthlyUsage,
-    previousMonthSpendIRR: Double?,
+    currentUsage: MonthlyUsage,
+    monthlyUsage: [String: MonthlyUsage],
+    range: SpendRange,
     records: [UsageRecord],
     prices: [String: ModelPrice],
     domainName: String,
     accessUserName: String,
     calendar: Calendar = Billing.calendar()
   ) -> Snapshot {
-    let pricedRecords: [UsageRecord]
-    if prices.isEmpty {
-      pricedRecords = []
-    } else {
-      pricedRecords = records.filter { prices[$0.model] != nil }
-    }
-    let summary = aggregate(records: pricedRecords, now: now, calendar: calendar)
-    let monthCost = weightedCost(summary.month, prices: prices)
-    let monthSpendIRR = usage.spendIRR
-    let monthToman = irrToToman(monthSpendIRR)
+    let pricedRecords = prices.isEmpty ? [] : records.filter { prices[$0.model] != nil }
+    let window = windows(now: now, calendar: calendar)
 
-    var todaySpendIRR = 0.0
-    var weekSpendIRR = 0.0
-    if monthCost > 0 {
-      todaySpendIRR = monthSpendIRR * weightedCost(summary.today, prices: prices) / monthCost
-      weekSpendIRR = monthSpendIRR * weightedCost(summary.weekInMonth, prices: prices) / monthCost
-    }
-    if !summary.weekCarryIn.total.isEmpty, let previousSpend = previousMonthSpendIRR {
-      let previousCost = weightedCost(summary.previousMonth, prices: prices)
-      if previousCost > 0 {
-        weekSpendIRR += previousSpend * weightedCost(summary.weekCarryIn, prices: prices) / previousCost
+    var monthUsage = PeriodUsage()
+    var todayUsage = PeriodUsage()
+    for record in pricedRecords where record.timestamp >= window.monthStart && record.timestamp < window.monthEnd && record.timestamp <= now {
+      monthUsage.add(record)
+      if record.timestamp >= window.todayStart {
+        todayUsage.add(record)
       }
     }
-    // Defensive clamps: rounding and skewed local logs must not invent money.
-    todaySpendIRR = min(max(todaySpendIRR, 0), monthSpendIRR)
-    weekSpendIRR = max(weekSpendIRR, todaySpendIRR)
+
+    let monthSpendIRR = currentUsage.spendIRR
+    let monthCost = weightedCost(monthUsage, prices: prices)
+    var todaySpendIRR = 0.0
+    if monthCost > 0 {
+      todaySpendIRR = min(max(monthSpendIRR * weightedCost(todayUsage, prices: prices) / monthCost, 0), monthSpendIRR)
+    }
+
+    var usageByPeriod = monthlyUsage
+    usageByPeriod[currentUsage.period] = currentUsage
+    let currentPeriod = periodString(for: now, calendar: calendar)
+    if usageByPeriod[currentPeriod] == nil {
+      usageByPeriod[currentPeriod] = currentUsage
+    }
+
+    let rangeResult = rangeResult(
+      range: range,
+      now: now,
+      monthlyUsage: usageByPeriod,
+      records: pricedRecords,
+      prices: prices,
+      calendar: calendar
+    )
 
     return Snapshot(
       updatedAt: now,
       domainName: domainName,
       accessUserName: accessUserName,
-      period: usage.period,
+      period: currentUsage.period,
       walletIRR: walletIRR,
       monthSpendIRR: monthSpendIRR,
-      monthBudgetIRR: usage.budgetIRR,
-      monthRequests: usage.requests,
+      monthBudgetIRR: currentUsage.budgetIRR,
+      monthRequests: currentUsage.requests,
+      month: monthUsage,
       todayToman: irrToToman(todaySpendIRR),
-      weekToman: irrToToman(weekSpendIRR),
-      monthToman: monthToman,
-      today: summary.today,
-      week: summary.week,
-      month: summary.month,
+      today: todayUsage,
+      range: rangeResult,
       prices: prices,
       dbRecordCount: pricedRecords.count,
       pricesAvailable: !prices.isEmpty
@@ -347,5 +452,26 @@ enum Billing {
       parts.append("\(compact(Double(tokens.cacheTotal))) cache")
     }
     return parts.joined(separator: " · ")
+  }
+
+  /// ISO calendar day in the billing timezone, e.g. 2026-12-31.
+  static func isoDay(_ date: Date, calendar: Calendar = Billing.calendar()) -> String {
+    let c = calendar.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+  }
+
+  private static let shortDayFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = defaultTimeZone
+    formatter.dateFormat = "d MMM yyyy"
+    return formatter
+  }()
+
+  /// Human label for the range, e.g. "31 Dec 2026" or "20 Jan 2025 – 20 Dec 2026".
+  static func rangeLabel(fromDay: Date, toDay: Date) -> String {
+    let from = shortDayFormatter.string(from: fromDay)
+    let to = shortDayFormatter.string(from: toDay)
+    return from == to ? from : "\(from) – \(to)"
   }
 }

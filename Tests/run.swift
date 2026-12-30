@@ -26,13 +26,17 @@ struct TestRunner {
     calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
   }
 
+  static func day(_ year: Int, _ month: Int, _ day: Int, calendar: Calendar = Billing.calendar()) -> Date {
+    date(year, month, day, 0, 0, calendar: calendar)
+  }
+
   static func main() {
     let cal = Billing.calendar()
     testFormatting()
     testWindows(cal)
-    testAggregate(cal)
+    testSpendRange(cal)
     testSnapshotAllocation(cal)
-    testWeekCrossingMonth(cal)
+    testRangeAcrossMonths(cal)
     testConfig()
     testOpenCodeParsing()
     testSQLiteRead()
@@ -78,72 +82,65 @@ struct TestRunner {
     let thursday = date(2026, 12, 31, 2, 19)
     let w = Billing.windows(now: thursday, calendar: cal)
     equal(w.todayStart, date(2026, 12, 31, 0, 0), "today start")
-    equal(w.weekStart, date(2026, 12, 26, 0, 0), "week starts Saturday")
     equal(w.monthStart, date(2026, 12, 1, 0, 0), "month start")
     equal(w.monthEnd, date(2027, 1, 1, 0, 0), "month end")
-    equal(w.previousMonthStart, date(2026, 11, 1, 0, 0), "previous month start")
-    expect(!w.weekCrossesMonth, "Dec 31 week does not cross month")
     equal(Billing.periodString(for: thursday, calendar: cal), "202612")
-
-    // Sunday belongs to the Saturday that started the week.
-    let sunday = date(2026, 12, 27, 10, 0)
-    equal(Billing.windows(now: sunday, calendar: cal).weekStart, date(2026, 12, 26, 0, 0), "Sunday week start")
-
-    // Saturday starts a new week the same day.
-    let saturday = date(2026, 12, 26, 0, 0)
-    equal(Billing.windows(now: saturday, calendar: cal).weekStart, date(2026, 12, 26, 0, 0), "Saturday week start")
-
-    // Friday 2027-01-01: week began Dec 26, which is in December.
-    let newYear = date(2027, 1, 1, 12, 0)
-    let crossing = Billing.windows(now: newYear, calendar: cal)
-    equal(crossing.monthStart, date(2027, 1, 1, 0, 0), "January month start")
-    equal(crossing.weekStart, date(2026, 12, 26, 0, 0), "crossing week start")
-    equal(crossing.previousMonthEnd, date(2027, 1, 1, 0, 0), "previous month end")
-    expect(crossing.weekCrossesMonth, "week crosses month boundary")
-    equal(Billing.periodString(for: crossing.weekStart, calendar: cal), "202612", "crossing week is in 202612")
-    equal(Billing.periodString(for: newYear, calendar: cal), "202701", "new period is 202701")
 
     // Tehran midnight differs from UTC midnight.
     let utc = ISO8601DateFormatter().date(from: "2026-12-30T22:49:00Z")!
     let utcWindows = Billing.windows(now: utc, calendar: cal)
     equal(utcWindows.todayStart, date(2026, 12, 31, 0, 0), "UTC evening is already next day in Tehran")
     equal(utcWindows.todayStart.timeIntervalSince1970, 1_798_662_600, "Tehran midnight epoch")
+
+    equal(Billing.isoDay(thursday, calendar: cal), "2026-12-31", "ISO day")
+    equal(
+      Billing.rangeLabel(fromDay: day(2026, 12, 31), toDay: day(2026, 12, 31)),
+      "31 Dec 2026",
+      "single-day label"
+    )
+    equal(
+      Billing.rangeLabel(fromDay: day(2025, 1, 20), toDay: day(2026, 12, 20)),
+      "20 Jan 2025 – 20 Dec 2026",
+      "multi-day label"
+    )
   }
 
-  static func testAggregate(_ cal: Calendar) {
-    let model = "DeepSeek-V4.1-Flash-1214"
-    func record(_ day: Int, _ month: Int, _ hour: Int, _ input: Int, model: String = model) -> UsageRecord {
-      let year = month == 1 ? 2027 : 2026
-      return UsageRecord(timestamp: date(year, month, day, hour, 0, calendar: cal), model: model, tokens: TokenTotals(input: input, output: 1, cacheRead: 2, cacheWrite: 3))
-    }
-    // Friday 2027-01-01 12:00 Tehran. Week = Sat Dec 26 00:00 → now.
-    let now = date(2027, 1, 1, 12, 0, calendar: cal)
-    let records = [
-      record(10, 12, 10, 1_000),   // earlier in December, outside the week
-      record(28, 12, 10, 30),      // in December, inside the week
-      record(31, 12, 23, 20),      // in December, inside the week
-      record(1, 1, 0, 100),        // today, inside January
-      record(5, 1, 0, 7),          // future relative to `now`
-    ]
-    let summary = Billing.aggregate(records: records, now: now, calendar: cal)
-    equal(summary.today.total.input, 100, "today input")
-    equal(summary.weekInMonth.total.input, 100, "week part in current month")
-    equal(summary.weekCarryIn.total.input, 50, "week part in previous month")
-    equal(summary.week.total.input, 150, "week total")
-    equal(summary.month.total.input, 100, "month total excludes previous month and future")
-    equal(summary.previousMonth.total.input, 1_050, "previous month total")
-    equal(summary.month.byModel[model]?.input, 100, "per-model month input")
-    equal(summary.month.total.output, 1, "output sums per record")
-    equal(summary.month.total.cacheRead, 2, "cache read sums per record")
-    equal(summary.month.total.cacheWrite, 3, "cache write sums per record")
+  static func testSpendRange(_ cal: Calendar) {
+    let now = date(2027, 1, 1, 12, 0)
 
-    // A December-only view (no crossing) has no carry-in.
-    let decemberNow = date(2026, 12, 31, 23, 30, calendar: cal)
-    let december = Billing.aggregate(records: records, now: decemberNow, calendar: cal)
-    expect(december.weekCarryIn.total.isEmpty, "no carry-in when week stays in month")
-    equal(december.today.total.input, 20, "Dec 31 is today")
-    equal(december.week.total.input, 50, "Dec 30-31 week total")
-    equal(december.month.total.input, 1_050, "December month total")
+    // Default selection is today..today.
+    let today = SpendRange.today(now: now, calendar: cal)
+    equal(today.fromDay, day(2027, 1, 1), "default from is today")
+    equal(today.toDay, day(2027, 1, 1), "default to is today")
+
+    equal(
+      Billing.periodsCovered(by: SpendRange(fromDay: day(2026, 12, 26), toDay: day(2027, 1, 2)), calendar: cal),
+      ["202612", "202701"],
+      "range crossing a month boundary"
+    )
+    equal(Billing.periodsCovered(by: today, calendar: cal), ["202701"], "single-day range")
+
+    let long = Billing.periodsCovered(by: SpendRange(fromDay: day(2025, 1, 20), toDay: day(2026, 12, 20)), calendar: cal)
+    equal(long.count, 24, "20 Jan 2025 → 20 Dec 2026 spans 24 months")
+    equal(long.first, "202501", "long range first period")
+    equal(long.last, "202612", "long range last period")
+
+    // Future days are clamped to today.
+    let future = SpendRange(fromDay: day(2027, 1, 1), toDay: day(2027, 3, 5)).clamped(now: now, calendar: cal)
+    equal(future.fromDay, day(2027, 1, 1), "today stays")
+    equal(future.toDay, day(2027, 1, 1), "future end clamps to today")
+    let futureStart = SpendRange(fromDay: day(2027, 2, 10), toDay: day(2027, 2, 12)).clamped(now: now, calendar: cal)
+    equal(futureStart.fromDay, day(2027, 1, 1), "future start clamps to today")
+    equal(futureStart.toDay, day(2027, 1, 1), "future range collapses to today")
+
+    // Reversed past input becomes from == to.
+    let reversed = SpendRange(fromDay: day(2026, 12, 29), toDay: day(2026, 12, 20)).clamped(now: now, calendar: cal)
+    equal(reversed.fromDay, day(2026, 12, 29), "from kept")
+    equal(reversed.toDay, day(2026, 12, 29), "to raised to from")
+    // Reversed input whose end is in the future clamps the end to today.
+    let reversedFuture = SpendRange(fromDay: day(2026, 12, 20), toDay: day(2027, 1, 5)).clamped(now: now, calendar: cal)
+    equal(reversedFuture.fromDay, day(2026, 12, 20), "future reversed from kept")
+    equal(reversedFuture.toDay, day(2027, 1, 1), "future reversed to clamps to today")
   }
 
   static func testSnapshotAllocation(_ cal: Calendar) {
@@ -157,128 +154,232 @@ struct TestRunner {
       UsageRecord(timestamp: date(2026, 12, 31, 1, 30, calendar: cal), model: "gpt-4o", tokens: TokenTotals(input: 9_000_000)),
     ]
     let usage = MonthlyUsage(period: "202612", requests: 42, inputTokens: 4_000_000, outputTokens: 0, spendMicroIRR: 4_000_000 * 1_000_000, budgetIRR: 6_000_000)
-    let snap = Billing.snapshot(
-      now: now,
-      walletIRR: 5_040_244,
-      usage: usage,
-      previousMonthSpendIRR: nil,
-      records: records,
-      prices: prices,
-      domainName: "personal",
-      accessUserName: "opencode",
-      calendar: cal
-    )
 
+    func makeSnapshot(
+      range: SpendRange,
+      usage: MonthlyUsage = usage,
+      monthly: [String: MonthlyUsage] = [:],
+      records: [UsageRecord] = records,
+      prices: [String: ModelPrice] = prices,
+      walletIRR: Double = 5_040_244
+    ) -> Snapshot {
+      Billing.snapshot(
+        now: now,
+        walletIRR: walletIRR,
+        currentUsage: usage,
+        monthlyUsage: monthly,
+        range: range,
+        records: records,
+        prices: prices,
+        domainName: "personal",
+        accessUserName: "opencode",
+        calendar: cal
+      )
+    }
+
+    // Default range: today..today. Month spend is Arvan's reported 4,000,000 IRR
+    // (= 400,000 Toman); today holds 3M of the month's 4M token cost.
+    let snap = makeSnapshot(range: SpendRange.today(now: now, calendar: cal))
     equal(snap.monthToman, 400_000, "month uses reported spend")
     equal(snap.todayToman, 300_000, "today is 3/4 of month cost")
-    equal(snap.weekToman, 400_000, "week is the whole month cost here")
+    equal(snap.range.spendToman, 300_000, "today's range equals today's spend")
+    expect(!snap.range.isExact, "a single day inside the month is an allocated share")
+    equal(snap.range.months.count, 1, "today touches one month")
+    equal(snap.range.months.first?.period, "202612", "today's month period")
+    equal(snap.range.months.first?.isWholeMonth, false, "today is not the whole month")
+    equal(snap.range.months.first?.reportedSpendIRR, 4_000_000, "reported month spend in IRR")
+    equal(snap.range.usage.total.input, 3_000_000, "range tokens exclude unpriced model and other days")
     equal(snap.dbRecordCount, 2, "unpriced model excluded")
     equal(snap.month.byModel["gpt-4o"], nil, "other provider not in breakdown")
-    equal(snap.month.modelsSorted(prices: prices), [model], "model order")
+    equal(snap.range.usage.byModel["gpt-4o"], nil, "other provider not in range breakdown")
+    equal(snap.range.usage.modelsSorted(prices: prices), [model], "model order")
     equal(snap.monthRequests, 42, "requests from Arvan")
     equal(snap.walletToman, 504_024.4, "wallet in Toman")
     equal(snap.roundedBalanceToman, 500_000, "wallet rounded to 50K")
-    equal(snap.menuBarTitle, "300K · 500K", "menu bar title")
+    equal(snap.menuBarTitle, "300K · 500K", "menu bar title still tracks today")
     expect(abs((snap.budgetFraction ?? 0) - 4_000_000.0 / 6_000_000.0) < 1e-9, "budget fraction")
     equal(snap.period, "202612", "period")
 
-    // Without prices the reported month still shows, but day/week cannot be allocated.
-    let noPrices = Billing.snapshot(
-      now: now,
-      walletIRR: 0,
-      usage: usage,
-      previousMonthSpendIRR: nil,
+    // Dec 30..31 covers the whole month's recorded cost, so the allocation
+    // returns the whole reported spend, but it is not a whole-month selection.
+    let twoDays = makeSnapshot(range: SpendRange(fromDay: day(2026, 12, 30), toDay: day(2026, 12, 31)))
+    equal(twoDays.range.spendToman, 400_000, "two days covering all cost allocate the full reported spend")
+    equal(twoDays.range.usage.total.input, 4_000_000, "two-day tokens")
+    expect(!twoDays.range.isExact, "Dec 30-31 does not cover Dec 1-29")
+    equal(twoDays.todayToman, 300_000, "menu bar today unchanged by the range")
+
+    // Dec 1..31 is the whole current month to date: exact reported spend, no
+    // allocation needed. This holds even without prices or local records.
+    let wholeMonth = makeSnapshot(range: SpendRange(fromDay: day(2026, 12, 1), toDay: day(2026, 12, 31)))
+    expect(wholeMonth.range.isExact, "whole month-to-date is exact")
+    equal(wholeMonth.range.spendToman, 400_000, "whole month reported spend")
+    equal(wholeMonth.range.months.first?.allocatedSpendIRR, 4_000_000, "whole month allocated == reported")
+
+    // Without prices the reported whole month still shows, but partial ranges
+    // and today cannot be allocated.
+    let noPrices = makeSnapshot(
+      range: SpendRange.today(now: now, calendar: cal),
       records: records,
       prices: [:],
-      domainName: "personal",
-      accessUserName: "opencode",
-      calendar: cal
+      walletIRR: 0
     )
     equal(noPrices.monthToman, 400_000, "month without prices")
     equal(noPrices.todayToman, 0, "today without prices")
-    equal(noPrices.weekToman, 0, "week without prices")
+    equal(noPrices.range.spendToman, 0, "today's range without prices")
+    expect(noPrices.range.usage.total.isEmpty, "no tokens without prices")
     expect(!noPrices.pricesAvailable, "prices unavailable flag")
 
-    // Zero month cost must not divide by zero.
-    let empty = Billing.snapshot(
-      now: now,
-      walletIRR: 0,
-      usage: MonthlyUsage(period: "202612", requests: 0, inputTokens: 0, outputTokens: 0, spendMicroIRR: 0, budgetIRR: nil),
-      previousMonthSpendIRR: nil,
-      records: [],
-      prices: prices,
-      domainName: "personal",
-      accessUserName: "opencode",
-      calendar: cal
+    let noPricesWhole = makeSnapshot(
+      range: SpendRange(fromDay: day(2026, 12, 1), toDay: day(2026, 12, 31)),
+      records: records,
+      prices: [:],
+      walletIRR: 0
     )
-    equal(empty.todayToman, 0)
-    equal(empty.weekToman, 0)
-    equal(empty.monthToman, 0)
+    expect(noPricesWhole.range.isExact, "whole month exact without prices")
+    equal(noPricesWhole.range.spendToman, 400_000, "whole month reported spend without prices")
+
+    // Zero month cost must not divide by zero.
+    let emptyUsage = MonthlyUsage(period: "202612", requests: 0, inputTokens: 0, outputTokens: 0, spendMicroIRR: 0, budgetIRR: nil)
+    let empty = makeSnapshot(
+      range: SpendRange.today(now: now, calendar: cal),
+      usage: emptyUsage,
+      monthly: [:],
+      records: [],
+      walletIRR: 0
+    )
+    equal(empty.todayToman, 0, "empty today")
+    equal(empty.range.spendToman, 0, "empty range")
+    equal(empty.monthToman, 0, "empty month")
     expect(empty.budgetFraction == nil, "no budget fraction without budget")
 
-    // A weekly figure can never be lower than today's.
-    let odd = Billing.snapshot(
-      now: now,
-      walletIRR: 0,
-      usage: usage,
-      previousMonthSpendIRR: nil,
+    // A single record today is the whole month's token cost.
+    let odd = makeSnapshot(
+      range: SpendRange.today(now: now, calendar: cal),
       records: [records[1]],
-      prices: prices,
-      domainName: "personal",
-      accessUserName: "opencode",
-      calendar: cal
+      walletIRR: 0
     )
     equal(odd.todayToman, 400_000, "single record today is the whole month")
-    equal(odd.weekToman, 400_000, "week clamped to at least today")
+    equal(odd.range.spendToman, 400_000, "range equals the whole month too")
+
+    // An explicit monthlyUsage entry for the current month must not override
+    // the freshly fetched currentUsage.
+    let staleCurrent = makeSnapshot(
+      range: SpendRange.today(now: now, calendar: cal),
+      monthly: ["202612": MonthlyUsage(period: "202612", requests: 1, inputTokens: 0, outputTokens: 0, spendMicroIRR: 1, budgetIRR: nil)]
+    )
+    equal(staleCurrent.monthToman, 400_000, "current usage wins over cached month")
+    equal(staleCurrent.range.spendToman, 300_000, "range uses fresh current usage")
   }
 
-  static func testWeekCrossingMonth(_ cal: Calendar) {
+  static func testRangeAcrossMonths(_ cal: Calendar) {
     let model = "DeepSeek-V4.1-Flash-1214"
     let prices = [model: ModelPrice(input: 1.0, output: 1.0, cacheRead: 0, cacheWrite: 0)]
-    // Friday 2027-01-01 12:00 Tehran; the week started Saturday 2026-12-26.
+    // Friday 2027-01-01 12:00 Tehran.
     let now = date(2027, 1, 1, 12, 0, calendar: cal)
-    func record(_ day: Int, _ month: Int, _ input: Int) -> UsageRecord {
-      let year = month == 1 ? 2027 : 2026
-      return UsageRecord(timestamp: date(year, month, day, 10, 0, calendar: cal), model: model, tokens: TokenTotals(input: input))
+    func record(_ year: Int, _ month: Int, _ day: Int, _ input: Int) -> UsageRecord {
+      UsageRecord(timestamp: date(year, month, day, 10, 0, calendar: cal), model: model, tokens: TokenTotals(input: input))
     }
     let records = [
-      record(28, 12, 1_000_000), // carry-in
-      record(29, 12, 1_000_000), // carry-in
-      record(10, 12, 2_000_000), // earlier in December, outside the week
-      record(1, 1, 1_000_000),   // today, in January
+      record(2026, 12, 10, 2_000_000), // earlier in December, outside Dec 28+ ranges
+      record(2026, 12, 28, 1_000_000),
+      record(2026, 12, 29, 1_000_000),
+      record(2027, 1, 1, 1_000_000),   // today, in January
     ]
-    let usage = MonthlyUsage(period: "202701", requests: 1, inputTokens: 1_000_000, outputTokens: 0, spendMicroIRR: 1_000_000 * 1_000_000, budgetIRR: nil)
-    let snap = Billing.snapshot(
-      now: now,
-      walletIRR: 3_000_000,
-      usage: usage,
-      previousMonthSpendIRR: 2_000_000,
-      records: records,
-      prices: prices,
-      domainName: "personal",
-      accessUserName: "opencode",
-      calendar: cal
-    )
-    // Previous month: 2,000,000 IRR × (2M carry-in cost / 4M total cost) = 1,000,000 IRR.
-    // Current month: 1,000,000 IRR entirely in the week and today.
-    equal(snap.monthToman, 100_000, "January month spend")
-    equal(snap.todayToman, 100_000, "today in January")
-    equal(snap.weekToman, 200_000, "week = January part + December carry-in")
-    equal(Billing.menuBarTitle(todayToman: snap.todayToman, balanceToman: snap.walletToman), "100K · 300K", "title")
+    let december = MonthlyUsage(period: "202612", requests: 10, inputTokens: 4_000_000, outputTokens: 0, spendMicroIRR: 2_000_000 * 1_000_000, budgetIRR: nil)
+    let january = MonthlyUsage(period: "202701", requests: 2, inputTokens: 1_000_000, outputTokens: 0, spendMicroIRR: 1_000_000 * 1_000_000, budgetIRR: nil)
+    let november = MonthlyUsage(period: "202611", requests: 5, inputTokens: 0, outputTokens: 0, spendMicroIRR: 500_000 * 1_000_000, budgetIRR: nil)
+    let monthly = ["202611": november, "202612": december, "202701": january]
 
-    // Without the previous month's spend the carry-in is simply left out.
-    let noPrevious = Billing.snapshot(
-      now: now,
-      walletIRR: 0,
-      usage: usage,
-      previousMonthSpendIRR: nil,
-      records: records,
-      prices: prices,
-      domainName: "personal",
-      accessUserName: "opencode",
-      calendar: cal
+    func makeSnapshot(range: SpendRange, usage: MonthlyUsage = january, records: [UsageRecord] = records) -> Snapshot {
+      Billing.snapshot(
+        now: now,
+        walletIRR: 3_000_000,
+        currentUsage: usage,
+        monthlyUsage: monthly,
+        range: range,
+        records: records,
+        prices: prices,
+        domainName: "personal",
+        accessUserName: "opencode",
+        calendar: cal
+      )
+    }
+
+    // Today (Jan 1): January reported 1,000,000 IRR, all of it today's cost.
+    let todaySnap = makeSnapshot(range: SpendRange.today(now: now, calendar: cal))
+    equal(todaySnap.monthToman, 100_000, "January month spend")
+    equal(todaySnap.todayToman, 100_000, "today in January")
+    equal(todaySnap.range.spendToman, 100_000, "today range in January")
+    equal(todaySnap.range.months.count, 1, "today touches January only")
+    expect(todaySnap.range.isExact, "today covers the whole current month to date: exact")
+    equal(todaySnap.menuBarTitle, "100K · 300K", "menu bar title")
+
+    // Dec 28..Jan 1: December partial (2/4 of its cost → 1,000,000 IRR) plus
+    // January whole month-to-date (1,000,000 IRR) = 2,000,000 IRR = 200,000 Toman.
+    let crossing = makeSnapshot(range: SpendRange(fromDay: day(2026, 12, 28), toDay: day(2027, 1, 1)))
+    equal(crossing.range.spendToman, 200_000, "crossing range = December share + January reported")
+    equal(crossing.range.months.map(\.period), ["202612", "202701"], "months in range, oldest first")
+    equal(crossing.range.months[0].isWholeMonth, false, "December portion is partial")
+    equal(crossing.range.months[0].allocatedSpendIRR, 1_000_000, "December allocated share")
+    equal(crossing.range.months[0].reportedSpendIRR, 2_000_000, "December reported spend")
+    equal(crossing.range.months[1].isWholeMonth, true, "January is whole to date")
+    equal(crossing.range.months[1].allocatedSpendIRR, 1_000_000, "January exact")
+    equal(crossing.range.months[1].requests, 2, "January requests")
+    expect(!crossing.range.isExact, "one partial month makes the range allocated")
+    equal(crossing.range.usage.total.input, 3_000_000, "range tokens = Dec 28 + 29 + Jan 1")
+    equal(crossing.range.usage.byModel[model]?.input, 3_000_000, "range per-model tokens")
+    equal(crossing.todayToman, 100_000, "menu bar today unchanged by crossing range")
+
+    // Dec 28..Dec 31 only: December partial share, no January.
+    let decemberOnly = makeSnapshot(range: SpendRange(fromDay: day(2026, 12, 28), toDay: day(2026, 12, 31)))
+    equal(decemberOnly.range.spendToman, 100_000, "December partial only")
+    equal(decemberOnly.range.months.map(\.period), ["202612"], "single past month")
+    equal(decemberOnly.range.usage.total.input, 2_000_000, "Dec 28-29 tokens")
+    expect(!decemberOnly.range.isExact, "partial past month")
+
+    // Dec 1..Dec 31: December is a whole past month → exact reported spend.
+    let wholeDecember = makeSnapshot(range: SpendRange(fromDay: day(2026, 12, 1), toDay: day(2026, 12, 31)))
+    equal(wholeDecember.range.spendToman, 200_000, "whole December reported")
+    expect(wholeDecember.range.isExact, "whole past month is exact")
+    equal(wholeDecember.range.usage.total.input, 4_000_000, "whole December tokens")
+
+    // Nov 1..Jan 1: November (no local records) + December + January are all
+    // whole → 50,000 + 200,000 + 100,000 = 350,000 Toman, exactly reported.
+    let threeMonths = makeSnapshot(
+      range: SpendRange(fromDay: day(2026, 11, 1), toDay: day(2027, 1, 1)),
+      records: records.filter { $0.timestamp < day(2027, 1, 1) }
     )
-    equal(noPrevious.weekToman, 100_000, "week without previous month spend")
+    equal(threeMonths.range.months.map(\.period), ["202611", "202612", "202701"], "three months")
+    equal(threeMonths.range.spendToman, 350_000, "whole months sum reported spend, even without local records")
+    expect(threeMonths.range.isExact, "all whole months → exact")
+    equal(threeMonths.range.months[0].allocatedSpendIRR, 500_000, "November exact without records")
+    equal(threeMonths.range.months[0].usage.total.input, 0, "November has no local tokens")
+
+    // A partial month with no local token cost contributes 0 (no share to compute).
+    let partialNoRecords = makeSnapshot(
+      range: SpendRange(fromDay: day(2026, 11, 15), toDay: day(2026, 11, 30)),
+      records: records.filter { $0.timestamp < day(2027, 1, 1) }
+    )
+    equal(partialNoRecords.range.months.map(\.period), ["202611"], "November only")
+    equal(partialNoRecords.range.spendToman, 0, "partial month without local records allocates nothing")
+    expect(!partialNoRecords.range.isExact, "partial month without records is not exact")
+
+    // A month missing from monthlyUsage counts as zero reported spend.
+    let missingMonth = makeSnapshot(range: SpendRange(fromDay: day(2026, 10, 1), toDay: day(2026, 10, 31)))
+    equal(missingMonth.range.spendToman, 0, "missing month usage is zero")
+    expect(missingMonth.range.isExact, "whole missing month has nothing to allocate")
+
+    // Range in the future collapses to today.
+    let futureRange = makeSnapshot(range: SpendRange(fromDay: day(2027, 2, 1), toDay: day(2027, 2, 10)))
+    equal(futureRange.range.range.fromDay, day(2027, 1, 1), "future range clamps to today")
+    equal(futureRange.range.range.toDay, day(2027, 1, 1), "future range clamps to today")
+    equal(futureRange.range.spendToman, 100_000, "future range equals today")
+
+    // Reversed range collapses to its first day.
+    let reversedRange = makeSnapshot(range: SpendRange(fromDay: day(2026, 12, 29), toDay: day(2026, 12, 28)))
+    equal(reversedRange.range.range.toDay, day(2026, 12, 29), "reversed range clamps to from")
+    equal(reversedRange.range.months.count, 1, "reversed range touches one month")
+    equal(reversedRange.range.spendToman, 50_000, "Dec 29 alone: 1M of 4M cost → 500,000 IRR = 50,000 Toman")
   }
 
   static func testConfig() {

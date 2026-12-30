@@ -11,7 +11,31 @@ enum OpenCodeBillingWidgetMain {
     OpenCodeBillingWidget --snapshot print one billing snapshot and exit
     OpenCodeBillingWidget --preview  open the dropdown after the first refresh
     OpenCodeBillingWidget --help     show this help
+
+  Options (with --snapshot or --render-preview):
+    --from YYYY-MM-DD  first day of the spend range (default: today)
+    --to YYYY-MM-DD    last day of the spend range (default: today)
   """
+
+  /// Parses `--from` / `--to` (Tehran calendar days) for CLI diagnostics.
+  private static func rangeArgument(_ arguments: [String]) -> SpendRange? {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = Billing.defaultTimeZone
+    formatter.dateFormat = "yyyy-MM-dd"
+    func day(_ flag: String) -> Date? {
+      guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count,
+            let date = formatter.date(from: arguments[index + 1]) else { return nil }
+      return date
+    }
+    let from = day("--from")
+    let to = day("--to")
+    guard from != nil || to != nil else { return nil }
+    let calendar = Billing.calendar()
+    let start = from ?? to!
+    let end = to ?? from!
+    return SpendRange(fromDay: calendar.startOfDay(for: start), toDay: calendar.startOfDay(for: end))
+  }
 
   static func main() {
     let arguments = CommandLine.arguments
@@ -45,7 +69,7 @@ enum OpenCodeBillingWidgetMain {
       do {
         let config = try Config.load()
         let service = BillingService(config: config)
-        outcome = await service.refresh(now: Date())
+        outcome = await service.refresh(range: rangeArgument(CommandLine.arguments), now: Date())
       } catch {
         outcome = RefreshOutcome(snapshot: nil, error: error.localizedDescription, nextDelay: 60, failureCount: 1)
       }
@@ -115,7 +139,7 @@ enum OpenCodeBillingWidgetMain {
       do {
         let config = try Config.load()
         let service = BillingService(config: config)
-        let outcome = await service.refresh(now: Date())
+        let outcome = await service.refresh(range: rangeArgument(CommandLine.arguments), now: Date())
         output = BillingService.diagnosticText(for: outcome)
         exitCode = outcome.error == nil ? 0 : 1
       } catch {
@@ -149,11 +173,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var refreshTask: Task<Void, Never>?
   private var snapshot: Snapshot?
   private var previewOpened = false
+  /// Range picked in the dropdown; nil means "today", re-evaluated on every
+  /// refresh so the widget follows the calendar day.
+  private var selectedRange: SpendRange?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     menuBar.onClick = { [weak self] in self?.togglePopover() }
     popover.onRefresh = { [weak self] in self?.refreshNow() }
     popover.onQuit = { NSApp.terminate(nil) }
+    popover.onRangeChange = { [weak self] range in
+      self?.selectedRange = range
+      self?.refreshNow()
+    }
 
     do {
       let config = try Config.load()
@@ -201,7 +232,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let outcome: RefreshOutcome
         if let service = self.service {
-          outcome = await service.refresh(now: Date())
+          let now = Date()
+          let range = self.selectedRange ?? SpendRange.today(now: now)
+          outcome = await service.refresh(range: range, now: now)
         } else {
           outcome = RefreshOutcome(
             snapshot: nil,

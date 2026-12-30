@@ -43,6 +43,9 @@ actor BillingService {
   private let client: ArvanClient
   private var targets: ResolvedTargets?
   private var cachedPrices: PriceCache?
+  /// Arvan-reported usage per period. Past months are final, so they are kept
+  /// for the lifetime of the process; the current month is always re-fetched.
+  private var monthlyUsage: [String: MonthlyUsage] = [:]
   private var failureCount = 0
 
   private var priceFileURL: URL {
@@ -58,36 +61,39 @@ actor BillingService {
     }
   }
 
-  func refresh(now: Date = Date()) async -> RefreshOutcome {
+  /// Refreshes wallet, current-month usage and the spend for `range` (defaults
+  /// to today). Other months the range touches are fetched once from Arvan
+  /// and cached in memory.
+  func refresh(range requestedRange: SpendRange? = nil, now: Date = Date()) async -> RefreshOutcome {
     do {
       let targets = try await resolveTargets()
       let wallet = try await client.wallet()
-      let usage = try await client.usage(domainID: targets.domainID, userID: targets.userID)
-      let prices = await prices(for: targets.modelIDs, now: now)
-
-      let records = OpenCodeUsage.load(dbPath: config.opencodeDBPath)
-      let pricedRecords = prices.isEmpty ? [] : records.filter { prices[$0.model] != nil }
       let calendar = Billing.calendar()
-      let window = Billing.windows(now: now, calendar: calendar)
-      let summary = Billing.aggregate(records: pricedRecords, now: now, calendar: calendar)
 
-      // If this week began in the previous month, the week total needs that
-      // month's reported spend as well as the current month's.
-      var previousMonthSpendIRR: Double?
-      if window.weekCrossesMonth, !summary.weekCarryIn.total.isEmpty {
-        let previousPeriod = Billing.periodString(for: window.previousMonthStart, calendar: calendar)
-        previousMonthSpendIRR = try? await client.usage(
-          domainID: targets.domainID,
-          userID: targets.userID,
-          period: previousPeriod
-        ).spendIRR
+      let currentUsage = try await client.usage(domainID: targets.domainID, userID: targets.userID)
+      monthlyUsage[currentUsage.period] = currentUsage
+
+      let selection = (requestedRange ?? SpendRange.today(now: now, calendar: calendar))
+        .clamped(now: now, calendar: calendar)
+      for period in Billing.periodsCovered(by: selection, calendar: calendar) {
+        guard period != currentUsage.period else { continue }
+        if monthlyUsage[period] == nil {
+          monthlyUsage[period] = try await client.usage(
+            domainID: targets.domainID,
+            userID: targets.userID,
+            period: period
+          )
+        }
       }
 
+      let prices = await prices(for: targets.modelIDs, now: now)
+      let records = OpenCodeUsage.load(dbPath: config.opencodeDBPath)
       let snapshot = Billing.snapshot(
         now: now,
         walletIRR: wallet.balanceIRR,
-        usage: usage,
-        previousMonthSpendIRR: previousMonthSpendIRR,
+        currentUsage: currentUsage,
+        monthlyUsage: monthlyUsage,
+        range: selection,
         records: records,
         prices: prices,
         domainName: targets.domainName,
@@ -99,6 +105,7 @@ actor BillingService {
     } catch {
       if let arvan = error as? ArvanError, arvan.status == 404 {
         targets = nil // domain/user ids may have changed; resolve again next time
+        monthlyUsage.removeAll()
       }
       failureCount += 1
       var delay = min(Self.maxBackoff, Self.refreshInterval * pow(2, Double(failureCount - 1)))
@@ -202,16 +209,21 @@ actor BillingService {
     lines.append("menu bar: \(s.menuBarTitle)")
     lines.append("wallet: \(Billing.grouped(s.walletToman)) Toman (rounded \(Billing.grouped(s.roundedBalanceToman)))")
     lines.append("today: \(Billing.grouped(s.todayToman)) Toman | \(Billing.tokenLine(s.today.total))")
-    lines.append("week:  \(Billing.grouped(s.weekToman)) Toman | \(Billing.tokenLine(s.week.total))")
+    let r = s.range
+    lines.append("range: \(Billing.isoDay(r.range.fromDay)) → \(Billing.isoDay(r.range.toDay)) (Asia/Tehran) | \(Billing.grouped(r.spendToman)) Toman\(r.isExact ? "" : " (allocated)") | \(Billing.tokenLine(r.usage.total))")
+    for month in r.months {
+      let kind = month.isWholeMonth ? "whole month, Arvan reported" : "partial month, allocated share"
+      lines.append("  \(month.period): \(Billing.grouped(Billing.irrToToman(month.allocatedSpendIRR))) Toman of \(Billing.grouped(Billing.irrToToman(month.reportedSpendIRR))) reported | \(month.requests) requests | \(kind)")
+    }
     let budget = s.monthBudgetIRR.map { " / budget \(Billing.grouped($0 / 10)) Toman (\(Int((s.budgetFraction ?? 0) * 100))%)" } ?? ""
     lines.append("month: \(Billing.grouped(s.monthToman)) Toman\(budget) | \(s.monthRequests) requests | \(Billing.tokenLine(s.month.total))")
     if let fraction = s.budgetFraction {
       lines.append(String(format: "budget used: %.1f%%", fraction * 100))
     }
-    lines.append("prices: \(s.pricesAvailable ? "\(s.prices.count) model(s)" : "unavailable (today/week cannot be allocated)")")
+    lines.append("prices: \(s.pricesAvailable ? "\(s.prices.count) model(s)" : "unavailable (partial months and today cannot be allocated)")")
     lines.append("opencode records: \(s.dbRecordCount)")
-    for model in s.month.modelsSorted(prices: s.prices) {
-      let t = s.month.byModel[model] ?? TokenTotals()
+    for model in r.usage.modelsSorted(prices: s.prices) {
+      let t = r.usage.byModel[model] ?? TokenTotals()
       lines.append("  \(model): in \(t.input) out \(t.output) cache_read \(t.cacheRead) cache_write \(t.cacheWrite)")
     }
     return lines.joined(separator: "\n")
