@@ -207,7 +207,7 @@ actor BillingService {
     lines.append("updated: \(ISO8601DateFormatter().string(from: s.updatedAt))")
     lines.append("target: domain=\(s.domainName) access_user=\(s.accessUserName) period=\(s.period)")
     lines.append("menu bar: \(s.menuBarTitle)")
-    lines.append("wallet: \(Billing.grouped(s.walletToman)) Toman (rounded \(Billing.grouped(s.roundedBalanceToman)))")
+    lines.append("wallet: \(Billing.grouped(s.walletToman)) Toman (menu bar \(Billing.compact(s.walletToman)))")
     lines.append("today: \(Billing.grouped(s.todayToman)) Toman | \(Billing.tokenLine(s.today.total))")
     let r = s.range
     lines.append("range: \(Billing.isoDay(r.range.fromDay)) → \(Billing.isoDay(r.range.toDay)) (Asia/Tehran) | \(Billing.grouped(r.spendToman)) Toman\(r.isExact ? "" : " (allocated)") | \(Billing.tokenLine(r.usage.total))")

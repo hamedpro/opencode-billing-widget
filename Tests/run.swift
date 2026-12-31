@@ -53,13 +53,10 @@ struct TestRunner {
 
   static func testFormatting() {
     equal(Billing.irrToToman(5_040_244), 504_024.4, "IRR to Toman")
-    equal(Billing.roundedDownTo50k(504_024), 500_000, "round 504,024 down")
-    equal(Billing.roundedDownTo50k(550_000), 550_000, "exact multiple stays")
-    equal(Billing.roundedDownTo50k(49_999), 0, "below 50K rounds to zero")
-    equal(Billing.roundedDownTo50k(-5), 0, "negative clamps to zero")
 
     equal(Billing.compact(0), "0")
     equal(Billing.compact(950), "950")
+    equal(Billing.compact(999), "999")
     equal(Billing.compact(1_000), "1K")
     equal(Billing.compact(1_250), "1.25K")
     equal(Billing.compact(17_760), "17.8K")
@@ -67,10 +64,14 @@ struct TestRunner {
     equal(Billing.compact(1_234_567), "1.23M")
     equal(Billing.compact(48_600_000), "48.6M")
 
+    equal(Billing.compact(452_000), "452K")
+    equal(Billing.compact(452_600), "453K")
     equal(Billing.grouped(504_024), "504,024")
     equal(Billing.grouped(1_234_567.8), "1,234,568")
-    equal(Billing.menuBarTitle(todayToman: 166_123, balanceToman: 504_024.4), "166K · 500K")
-    equal(Billing.menuBarTitle(todayToman: 0, balanceToman: 40_000), "0 · 0")
+    equal(Billing.menuBarTitle(todayToman: 166_123, balanceToman: 504_024.4), "166K · 504K", "balance rounded to nearest thousand")
+    equal(Billing.menuBarTitle(todayToman: 166_123, balanceToman: 452_321), "166K · 452K", "balance is K, not floored to 50K")
+    equal(Billing.menuBarTitle(todayToman: 0, balanceToman: 40_000), "0 · 40K", "small balance still shows in K")
+    equal(Billing.menuBarTitle(todayToman: -5, balanceToman: -1), "0 · 0", "negative clamps to zero")
 
     let line = Billing.tokenLine(TokenTotals(input: 533_000, output: 129_000, cacheRead: 17_760_000, cacheWrite: 0))
     equal(line, "533K in · 129K out · 17.8M cache", "token line")
@@ -195,8 +196,7 @@ struct TestRunner {
     equal(snap.range.usage.modelsSorted(prices: prices), [model], "model order")
     equal(snap.monthRequests, 42, "requests from Arvan")
     equal(snap.walletToman, 504_024.4, "wallet in Toman")
-    equal(snap.roundedBalanceToman, 500_000, "wallet rounded to 50K")
-    equal(snap.menuBarTitle, "300K · 500K", "menu bar title still tracks today")
+    equal(snap.menuBarTitle, "300K · 504K", "menu bar title still tracks today")
     expect(abs((snap.budgetFraction ?? 0) - 4_000_000.0 / 6_000_000.0) < 1e-9, "budget fraction")
     equal(snap.period, "202612", "period")
 

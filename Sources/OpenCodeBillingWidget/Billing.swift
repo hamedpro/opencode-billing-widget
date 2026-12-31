@@ -169,7 +169,6 @@ struct Snapshot: Equatable, Sendable {
   var pricesAvailable: Bool
 
   var walletToman: Double { Billing.irrToToman(walletIRR) }
-  var roundedBalanceToman: Double { Billing.roundedDownTo50k(walletToman) }
   var monthToman: Double { Billing.irrToToman(monthSpendIRR) }
 
   /// Budget usage for the current month, 0...1, when a budget is configured.
@@ -393,11 +392,6 @@ enum Billing {
 
   static func irrToToman(_ irr: Double) -> Double { irr / 10 }
 
-  static func roundedDownTo50k(_ toman: Double) -> Double {
-    guard toman > 0 else { return 0 }
-    return floor(toman / 50_000) * 50_000
-  }
-
   /// Compact number for the menu bar and token columns: 950, 166K, 1.23M.
   static func compact(_ value: Double) -> String {
     let v = abs(value)
@@ -438,7 +432,7 @@ enum Billing {
 
   static func menuBarTitle(todayToman: Double, balanceToman: Double) -> String {
     let today = compact(max(0, todayToman))
-    let left = compact(roundedDownTo50k(balanceToman))
+    let left = compact(max(0, balanceToman))
     return "\(today) · \(left)"
   }
 

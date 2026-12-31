@@ -344,7 +344,7 @@ final class BillingContentViewController: NSViewController {
       rangeNote.isHidden = false
 
       balanceValue.stringValue = Billing.grouped(snap.walletToman)
-      balanceNote.stringValue = "Wallet balance · menu bar shows \(Billing.grouped(snap.roundedBalanceToman)) (rounded to 50K)"
+      balanceNote.stringValue = "Wallet balance · menu bar shows \(Billing.compact(snap.walletToman)) Toman"
     } else {
       rangeValue.stringValue = "—"
       rangeTokens.stringValue = "Waiting for Arvan…"
@@ -355,11 +355,11 @@ final class BillingContentViewController: NSViewController {
       budgetBar.isHidden = true
       breakdownRangeLabel.stringValue = ""
       balanceValue.stringValue = "—"
-      balanceNote.stringValue = "Wallet balance · menu bar shows it rounded to 50K"
+      balanceNote.stringValue = "Wallet balance · menu bar shows it to the nearest thousand"
     }
 
     let sourceName = snap?.accessUserName ?? accessUserName
-    var footnote = "Spend for the selected range comes from Arvan's reported monthly spend for access user “\(sourceName)”: whole months are exact, partial months are shares weighted by OpenCode token cost per model. The menu bar always shows today's share and the wallet balance rounded to 50K."
+    var footnote = "Spend for the selected range comes from Arvan's reported monthly spend for access user “\(sourceName)”: whole months are exact, partial months are shares weighted by OpenCode token cost per model. The menu bar always shows today's share and the wallet balance rounded to the nearest thousand (e.g. 452K)."
     if let snap, !snap.pricesAvailable {
       footnote += " Model prices are unavailable right now, so partial months and today cannot be allocated."
     }

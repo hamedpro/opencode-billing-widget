@@ -5,10 +5,10 @@ Today's **ArvanCloud AIaaS** spending and the money left, always in your macOS m
 The menu bar shows two compact numbers:
 
 ```
-293K · 350K
+293K · 352K
 ```
 
-**Today's spend in Toman** · **wallet balance rounded down to 50K Toman**.
+**Today's spend in Toman** · **wallet balance in thousands, rounded to the nearest K Toman** (e.g. `452K`).
 
 Click it for the full picture: a **From / To date range picker** (default: today), the spend and tokens for that range, this month's budget, the exact wallet balance, and a per-model token breakdown (input, output, cache) for the selected range.
 
@@ -22,7 +22,7 @@ Spending is **Arvan's reported spend** for the AIaaS access user `opencode`, not
 | --- | --- |
 | Selected range | For every calendar month the range touches, Arvan's reported spend for that access user (`GET …/access-users/{user}/usage?period=YYYYMM` → `spendMicroIRR / 1e6` IRR). A **whole month** (or the whole current month to date) is exact. A **partial month** is that month's reported spend × the share of the month's OpenCode token cost that falls inside the range. |
 | Today (menu bar) | Today's share of the current month's reported spend, weighted the same way. The menu bar always tracks today, whichever range is selected in the dropdown. |
-| Money left | `GET /resid/v1/wallets/me` → `totalBalance` (IRR), shown as Toman (`÷ 10`). The menu bar rounds it **down** to the nearest 50,000 Toman. |
+| Money left | `GET /resid/v1/wallets/me` → `totalBalance` (IRR), shown as Toman (`÷ 10`). The menu bar shows it in thousands, rounded to the nearest K Toman (e.g. `452K`); the dropdown shows the exact amount. |
 | Token breakdown | `~/.local/share/opencode/opencode.db`, table `session_message`, assistant messages (`tokens.input`, `output`, `cache.read`, `cache.write`, `model.id`) whose timestamp falls in the selected range. Opened read-only. |
 | Model prices | `GET /ai/v1/models`, limited to the models the access user may call, cached for 6 hours in `~/Library/Application Support/OpenCodeBillingWidget/prices.json` and reused if the catalogue is unreachable. Used only as weights for partial months. |
 
